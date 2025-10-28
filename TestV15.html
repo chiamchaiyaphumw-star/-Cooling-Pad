@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cooling Pad Counter</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        #container {
+            position: relative;
+            width: 100%;
+            max-width: 640px;
+            margin: auto;
+            border-radius: 0.75rem;
+            overflow: hidden;
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+            aspect-ratio: 1 / 1;
+        }
+        video, canvas, #image-display {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        video { z-index: 10; }
+        #image-display { z-index: 15; object-fit: contain; }
+        canvas { z-index: 20; }
+        #upload-input { display: none; }
+    </style>
+</head>
+<body class="bg-gray-100 flex flex-col items-center justify-center min-h-screen p-4 font-sans">
+
+    <div class="w-full max-w-2xl text-center mb-6">
+        <h1 class="text-4xl font-bold text-gray-800">เครื่องนับจำนวนชั้น Cooling Pad</h1>
+        <p class="text-gray-600 mt-2">เปิดกล้อง หรือ อัปโหลดรูปภาพเพื่อเริ่มนับจำนวน</p>
+    </div>
+
+    <div class="bg-white p-6 rounded-xl shadow-lg mb-6 text-center">
+        <h2 class="text-2xl font-semibold text-gray-500">จำนวนที่นับได้:</h2>
+        <p id="count-display" class="text-7xl font-bold text-blue-600">0</p>
+    </div>
+
+    <div id="container" class="bg-black">
+        <video id="webcam" autoplay playsinline></video>
+        <img id="image-display" src="" alt="Uploaded image preview"/>
+        <canvas id="canvas"></canvas>
+    </div>
+    
+    <!-- ปุ่มควบคุม -->
+    <div class="flex space-x-4 mt-6">
+        <button id="start-btn" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-8 rounded-full shadow-lg transition-transform transform hover:scale-105">
+            เปิดกล้อง
+        </button>
+        <button id="upload-btn" class="bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-8 rounded-full shadow-lg transition-transform transform hover:scale-105">
+            อัปโหลดรูปภาพ
+        </button>
+    </div>
+    <input type="file" id="upload-input" accept="image/*">
+    <p id="status" class="text-gray-500 mt-4 h-6"></p>
+
+    <script>
+        // ----------- ตั้งค่าตรงนี้! (โปรดตรวจสอบอย่างละเอียด) -----------
+        const ROBOFLOW_PROJECT_ID = "project-pad-pn6o7";
+        const ROBOFLOW_VERSION_NUMBER = "5";
+        const ROBOFLOW_API_KEY = "jdopmXG1BsZFdix1D5VA";
+        const INFERENCE_SIZE = 640;
+        // -----------------------------------------------------------
+
+        const video = document.getElementById('webcam');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const startBtn = document.getElementById('start-btn');
+        const uploadBtn = document.getElementById('upload-btn');
+        const uploadInput = document.getElementById('upload-input');
+        const imageDisplay = document.getElementById('image-display');
+        const countDisplay = document.getElementById('count-display');
+        const statusText = document.getElementById('status');
+        
+        let isDetecting = false;
+        let videoStream;
+        let loopRaf;
+
+        // --- Event Listeners ---
+        startBtn.addEventListener('click', toggleWebcam);
+        uploadBtn.addEventListener('click', () => uploadInput.click());
+        uploadInput.addEventListener('change', handleFileUpload);
+
+        function validateConfig() {
+            if (!ROBOFLOW_API_KEY || !ROBOFLOW_PROJECT_ID || ROBOFLOW_API_KEY === "YOUR_API_KEY") {
+                statusText.textContent = "Error: กรุณาใส่ข้อมูล API ในโค้ดก่อน";
+                return false;
+            }
+            return true;
+        }
+        
+        function toggleWebcam() {
+            if (!validateConfig()) return;
+            if (isDetecting) stopWebcam();
+            else startWebcam();
+        }
+
+        function startWebcam() {
+            stopWebcam(); // Reset everything first
+            imageDisplay.style.display = 'none';
+            video.style.display = 'block';
+
+            navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
+                .then(stream => {
+                    videoStream = stream;
+                    video.srcObject = stream;
+                    video.addEventListener('loadeddata', () => {
+                        canvas.width = canvas.offsetWidth;
+                        canvas.height = canvas.offsetHeight;
+                        isDetecting = true;
+                        startBtn.textContent = "ปิดกล้อง";
+                        startBtn.classList.replace('bg-blue-600', 'bg-red-600');
+                        detectLoop();
+                    });
+                }).catch(err => {
+                    console.error("Webcam Error: ", err);
+                    statusText.textContent = "Error: ไม่สามารถเข้าถึงกล้องได้";
+                });
+        }
+
+        function stopWebcam() {
+            isDetecting = false;
+            cancelAnimationFrame(loopRaf);
+            if (videoStream) {
+                videoStream.getTracks().forEach(track => track.stop());
+            }
+            video.srcObject = null;
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            countDisplay.textContent = "0";
+            statusText.textContent = "";
+            startBtn.textContent = "เปิดกล้อง";
+            startBtn.classList.replace('bg-red-600', 'bg-blue-600');
+        }
+        
+        function handleFileUpload(event) {
+            if (!validateConfig()) return;
+            const file = event.target.files[0];
+            if (!file) return;
+
+            stopWebcam();
+            video.style.display = 'none';
+
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                imageDisplay.src = e.target.result;
+                imageDisplay.style.display = 'block';
+                imageDisplay.onload = () => {
+                     canvas.width = canvas.offsetWidth;
+                     canvas.height = canvas.offsetHeight;
+                     detectFromImage(imageDisplay);
+                }
+            };
+            reader.readAsDataURL(file);
+        }
+
+        async function detectFromImage(source) {
+            statusText.textContent = "กำลังวิเคราะห์...";
+            
+            const tempCanvas = document.createElement('canvas');
+            tempCanvas.width = INFERENCE_SIZE;
+            tempCanvas.height = INFERENCE_SIZE;
+            const tempCtx = tempCanvas.getContext('2d');
+            tempCtx.drawImage(source, 0, 0, INFERENCE_SIZE, INFERENCE_SIZE);
+            const imageBase64 = tempCanvas.toDataURL('image/jpeg');
+
+            await runInference(imageBase64);
+        }
+
+        async function detectLoop() {
+            if (!isDetecting) return;
+            const tempCanvas = document.createElement('canvas');
+            tempCanvas.width = INFERENCE_SIZE;
+            tempCanvas.height = INFERENCE_SIZE;
+            const tempCtx = tempCanvas.getContext('2d');
+            tempCtx.drawImage(video, 0, 0, INFERENCE_SIZE, INFERENCE_SIZE);
+            const imageBase64 = tempCanvas.toDataURL('image/jpeg');
+            
+            await runInference(imageBase64);
+            
+            if (isDetecting) {
+                loopRaf = requestAnimationFrame(detectLoop);
+            }
+        }
+        
+        async function runInference(imageBase64) {
+            const apiUrl = `https://detect.roboflow.com/${ROBOFLOW_PROJECT_ID}/${ROBOFLOW_VERSION_NUMBER}?api_key=${ROBOFLOW_API_KEY}`;
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 15000); // 15 วินาที timeout
+
+            try {
+                const response = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: imageBase64,
+                    signal: controller.signal
+                });
+                clearTimeout(timeoutId);
+                if (!response.ok) {
+                    let errorMsg = `API Error (${response.status}): `;
+                    try { const errorData = await response.json(); errorMsg += errorData.message || response.statusText; } 
+                    catch (e) { errorMsg += response.statusText; }
+                    throw new Error(errorMsg);
+                }
+                const data = await response.json();
+                statusText.textContent = "";
+                drawBoxes(data.predictions || []);
+            } catch (error) {
+                if (error.name === 'AbortError') {
+                    statusText.textContent = "Error: การเชื่อมต่อช้าเกินไป (Timeout)";
+                } else {
+                    console.error('Fetch Error:', error);
+                    statusText.textContent = `Error: ${error.message}`;
+                }
+            }
+        }
+
+        function drawBoxes(predictions) {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            countDisplay.textContent = predictions.length;
+            const xScale = canvas.width / INFERENCE_SIZE;
+            const yScale = canvas.height / INFERENCE_SIZE;
+
+            predictions.forEach(p => {
+                const x = (p.x - p.width / 2) * xScale;
+                const y = (p.y - p.height / 2) * yScale;
+                const width = p.width * xScale;
+                const height = p.height * yScale;
+                
+                ctx.strokeStyle = '#00FF00';
+                ctx.lineWidth = 3;
+                ctx.strokeRect(x, y, width, height);
+                ctx.fillStyle = '#00FF00';
+                ctx.font = '18px Arial';
+                ctx.fillText(`${p.class} (${Math.round(p.confidence*100)}%)`, x, y > 20 ? y - 8 : y + 20);
+            });
+        }
+    </script>
+</body>
+</html>
+
